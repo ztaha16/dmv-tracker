@@ -1,13 +1,9 @@
 import { useState, useEffect, useRef } from "react";
-import { createClient } from "@supabase/supabase-js";
+import { auth, signIn, signOutUser, onAuthStateChanged, loadAll, saveDoc, removeDoc, clearCollection } from "./db.js";
+import { copyFromSupabase } from "./copyFromSupabase.js";
 import { MapContainer, TileLayer, Marker, Popup } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-
-const supabase = createClient(
-  "https://hdnenizzfrzhwmpcvtei.supabase.co",
-  "sb_publishable_8_3d7wff0sau_GGUf5qTNQ_BsXpMIiC"
-);
 
 const PALETTE = {
   bg: "#FFF8FC", card: "#FFFFFF", border: "#FFE0F0",
@@ -69,62 +65,47 @@ const pinVisitedIcon = makePin(PALETTE.pinVisited);
 const pinWishlistIcon = makePin(PALETTE.pinWishlist);
 
 /* ── Database helpers ── */
+const toPlace = r => ({
+  id: r.id, name: r.name || "", categories: r.categories || [], cost: r.cost || "",
+  locations: r.locations || [], website: r.website || "", imageUrl: r.image_url || "",
+  rating: r.rating || 0, visited: r.visited || false, notes: r.notes || "",
+  dietary: r.dietary || [], vibes: r.vibes || [],
+  branches: r.branches || [],
+  lat: r.lat ?? null, lng: r.lng ?? null, address: r.address || ""
+});
 async function dbLoadPlaces() {
-  const { data, error } = await supabase.from("places").select("*").order("name");
-  if (error) { console.error(error); return []; }
-  return data.map(r => ({
-    id: r.id, name: r.name, categories: r.categories || [], cost: r.cost || "",
-    locations: r.locations || [], website: r.website || "", imageUrl: r.image_url || "",
-    rating: r.rating || 0, visited: r.visited || false, notes: r.notes || "",
-    dietary: r.dietary || [], vibes: r.vibes || [],
-    branches: r.branches || [],
-    lat: r.lat ?? null, lng: r.lng ?? null, address: r.address || ""
-  }));
+  const rows = await loadAll("places");
+  return rows.map(toPlace).sort((a, b) => a.name.localeCompare(b.name));
 }
 async function dbLoadConfig() {
-  const { data, error } = await supabase.from("config").select("*");
-  if (error) { console.error(error); return EMPTY_CONFIG; }
+  const rows = await loadAll("config");
   const config = { ...EMPTY_CONFIG };
-  data.forEach(r => { if (r.key in config) config[r.key] = r.value; });
+  rows.forEach(r => { if (r.id in config) config[r.id] = r.value; });
   return config;
 }
 async function dbUpsertPlace(place) {
-  const row = {
-    id: place.id, name: place.name, categories: place.categories, cost: place.cost,
+  await saveDoc("places", place.id, {
+    name: place.name, categories: place.categories, cost: place.cost,
     locations: place.locations, website: place.website, image_url: place.imageUrl,
     rating: place.rating, visited: place.visited, notes: place.notes,
     dietary: place.dietary || [], vibes: place.vibes || [],
     branches: place.branches || [],
     lat: place.lat, lng: place.lng, address: place.address
-  };
-  const { error } = await supabase.from("places").upsert(row);
-  if (error) console.error(error);
+  });
 }
-async function dbDeletePlace(id) {
-  const { error } = await supabase.from("places").delete().eq("id", id);
-  if (error) console.error(error);
-}
-async function dbSaveConfig(key, value) {
-  const { error } = await supabase.from("config").upsert({ key, value });
-  if (error) console.error(error);
-}
-async function dbClearAllPlaces() {
-  const { error } = await supabase.from("places").delete().neq("id", "");
-  if (error) console.error(error);
-}
+const dbDeletePlace = id => removeDoc("places", id);
+const dbSaveConfig = (key, value) => saveDoc("config", key, { value });
+const dbClearAllPlaces = () => clearCollection("places");
 async function dbLoadPlans() {
-  const { data, error } = await supabase.from("plans").select("*").order("created_at");
-  if (error) { console.error(error); return []; }
-  return data.map(r => ({ id: r.id, name: r.name, stops: r.stops || [] }));
+  const rows = await loadAll("plans");
+  return rows
+    .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")))
+    .map(r => ({ id: r.id, name: r.name, stops: r.stops || [], created_at: r.created_at }));
 }
 async function dbUpsertPlan(plan) {
-  const { error } = await supabase.from("plans").upsert({ id: plan.id, name: plan.name, stops: plan.stops || [] });
-  if (error) console.error(error);
+  await saveDoc("plans", plan.id, { name: plan.name, stops: plan.stops || [], created_at: plan.created_at || new Date().toISOString() });
 }
-async function dbDeletePlan(id) {
-  const { error } = await supabase.from("plans").delete().eq("id", id);
-  if (error) console.error(error);
-}
+const dbDeletePlan = id => removeDoc("plans", id);
 
 // Geocode a free-text address to {lat,lng,town}. Returns null if not found.
 async function geocodeAddress(q) {
@@ -921,13 +902,35 @@ export default function App() {
   const [nearMe, setNearMe] = useState(false);
   const [geoMsg, setGeoMsg] = useState("");
 
-  useEffect(() => {
-    (async () => {
+  const [user, setUser] = useState(null);
+  const [copying, setCopying] = useState(false);
+
+  const loadEverything = async () => {
+    try {
       const [pl, cfg, plansData] = await Promise.all([dbLoadPlaces(), dbLoadConfig(), dbLoadPlans()]);
       setPlaces(pl); setConfig(cfg); setPlans(plansData);
-      setLoading(false);
-    })();
-  }, []);
+    } catch (e) {
+      console.error(e);
+      alert("Couldn't load your places. Please refresh.");
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => { loadEverything(); }, []);
+  useEffect(() => onAuthStateChanged(auth, setUser), []);
+
+  const handleCopy = async () => {
+    setCopying(true);
+    try {
+      const n = await copyFromSupabase();
+      await loadEverything();
+      alert(`Copied ${n} places.`);
+    } catch (e) {
+      console.error(e);
+      alert("Copy failed: " + e.message);
+    }
+    setCopying(false);
+  };
 
   const handleSave = async (place) => {
     const exists = places.find(p => p.id === place.id);
@@ -1067,6 +1070,12 @@ export default function App() {
           </div>
           {page === "tracker" && (
             <button onClick={() => setModal({})} style={{ padding: "10px 22px", borderRadius: 10, border: "none", background: PALETTE.accent, color: "#fff", fontFamily: "'DM Sans',sans-serif", fontSize: 14, fontWeight: 600, cursor: "pointer", boxShadow: "0 4px 12px rgba(212,130,154,.3)" }}>+ Add Place</button>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 12, fontSize: 12 }}>
+          <button onClick={user ? signOutUser : signIn}>{user ? `Sign out (${user.email})` : "Sign in to edit"}</button>
+          {user && places.length === 0 && (
+            <button onClick={handleCopy} disabled={copying}>{copying ? "Copying..." : "Copy my places from Supabase"}</button>
           )}
         </div>
         <div style={{ display: "flex", gap: 8, marginTop: 20, flexWrap: "wrap" }}>
